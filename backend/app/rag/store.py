@@ -9,7 +9,10 @@ _client: AsyncQdrantClient | None = None
 def get_qdrant() -> AsyncQdrantClient:
     global _client
     if _client is None:
-        _client = AsyncQdrantClient(url=settings.qdrant_url)
+        kwargs: dict = {"url": settings.qdrant_url}
+        if settings.qdrant_api_key:
+            kwargs["api_key"] = settings.qdrant_api_key
+        _client = AsyncQdrantClient(**kwargs)
     return _client
 
 

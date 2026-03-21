@@ -25,7 +25,7 @@ def upgrade() -> None:
         sa.Column("health_context", sa.Text(), nullable=True),
         sa.Column("goals", sa.Text(), nullable=True),
         sa.Column("knowledge_mode", sa.String(20), nullable=False, server_default="augmented"),
-        sa.Column("personal_memory_enabled", sa.Boolean(), nullable=False, server_default="1"),
+        sa.Column("personal_memory_enabled", sa.Boolean(), nullable=False, server_default=sa.text("true")),
         sa.Column("created_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),
         sa.Column("updated_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),
         sa.PrimaryKeyConstraint("id"),

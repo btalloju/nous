@@ -79,6 +79,53 @@ docker compose up
 
 ---
 
+## Cloud Deployment (Free Tier)
+
+Deploy Nous at zero cost using Vercel + Render + Neon + Qdrant Cloud.
+
+```
+Browser ──→ Vercel (Next.js) ── rewrites /api/* ──→ Render (FastAPI)
+               free, always on                         free, sleeps 15min idle
+                                                           │           │
+                                                      Neon (PG)   Qdrant Cloud
+                                                      free 0.5GB  free 1GB
+```
+
+No CORS needed — the Next.js rewrite in `next.config.ts` proxies `/api/*` server-side.
+
+### Steps
+
+**1. Neon (PostgreSQL)**
+- Create a free project at [neon.tech](https://neon.tech)
+- Copy the connection string (`postgresql://user:pass@host/dbname`)
+
+**2. Qdrant Cloud (Vector DB)**
+- Create a free cluster at [cloud.qdrant.io](https://cloud.qdrant.io)
+- Copy the cluster URL and API key
+
+**3. Render (Backend)**
+- Connect your GitHub repo at [render.com](https://render.com)
+- Render auto-detects `render.yaml` — click **Apply**
+- Set these environment variables in the Render dashboard:
+  - `DATABASE_URL` — your Neon connection string (with `+asyncpg` driver: `postgresql+asyncpg://...`)
+  - `QDRANT_URL` — your Qdrant Cloud cluster URL
+  - `QDRANT_API_KEY` — your Qdrant Cloud API key
+  - `GEMINI_API_KEY` — your Google AI Studio key
+  - `NOUS_PASSWORD` — your login password
+
+**4. Vercel (Frontend)**
+- Import the `frontend/` folder from your GitHub repo at [vercel.com](https://vercel.com)
+- Set root directory to `frontend/`
+- Add environment variable: `NEXT_PUBLIC_API_URL` = your Render service URL (e.g. `https://nous-backend.onrender.com`)
+- Deploy
+
+**5. Done**
+- Visit your Vercel URL → login → start chatting
+
+> **Note on cold starts:** The Render free tier sleeps after 15 minutes of inactivity. First request after sleep takes ~30 seconds. Neon wakes in ~500ms.
+
+---
+
 ## Running Tests
 
 ```bash
@@ -103,11 +150,13 @@ npx tsc --noEmit
 | `GEMINI_API_KEY` | — | Google AI Studio key |
 | `OPENAI_API_KEY` | — | OpenAI key (optional) |
 | `ANTHROPIC_API_KEY` | — | Anthropic key (optional) |
-| `DEFAULT_MODEL` | `gemini/gemini-2.0-flash` | LiteLLM model string |
-| `PLAN_MODEL` | `gemini/gemini-2.0-flash` | Model for plan generation |
+| `DEFAULT_MODEL` | `gemini/gemini-2.5-flash` | LiteLLM model string |
+| `PLAN_MODEL` | `gemini/gemini-2.5-flash` | Model for plan generation |
+| `MEMORY_MODEL` | `gemini/gemini-2.5-flash` | Model for memory extraction |
 | `EMBEDDING_MODEL` | `gemini/text-embedding-004` | Embedding model |
 | `QDRANT_URL` | `http://localhost:6333` | Qdrant endpoint |
-| `DATABASE_URL` | `sqlite+aiosqlite:////data/nous.db` | SQLAlchemy URL |
+| `QDRANT_API_KEY` | — | API key for Qdrant Cloud (leave empty for local) |
+| `DATABASE_URL` | `sqlite+aiosqlite:////data/nous.db` | SQLAlchemy URL (use `postgresql+asyncpg://...` for cloud) |
 
 ---
 
