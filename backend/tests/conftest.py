@@ -37,12 +37,24 @@ async def test_db():
 
 @pytest.fixture
 def mock_litellm_chat(mocker):
-    """Patch litellm.acompletion with a predictable response."""
-    mock_response = MagicMock()
-    mock_response.choices[0].message.content = "Test response"
-    mock_response.choices[0].message.tool_calls = None
+    """Patch litellm.acompletion for both streaming and non-streaming calls.
 
-    mock_fn = AsyncMock(return_value=mock_response)
+    Non-streaming (tools round): returns a response with content and no tool calls.
+    Streaming (final response): returns an async generator yielding one text chunk.
+    """
+    async def _acompletion(*args, **kwargs):
+        if kwargs.get("stream"):
+            async def _stream_gen():
+                chunk = MagicMock()
+                chunk.choices[0].delta.content = "Test response"
+                yield chunk
+            return _stream_gen()
+        resp = MagicMock()
+        resp.choices[0].message.content = "Test response"
+        resp.choices[0].message.tool_calls = None
+        return resp
+
+    mock_fn = AsyncMock(side_effect=_acompletion)
     mocker.patch("litellm.acompletion", new=mock_fn)
     return mock_fn
 

@@ -1,12 +1,10 @@
 """
 Integration tests for app.agent.tool_handlers.
-Each handler is called directly (not via HTTP).
-AsyncSessionLocal is patched to yield the in-memory test_db session.
+Handlers now accept db and qdrant via keyword args — no AsyncSessionLocal.
 """
 import uuid
 import pytest
 import pytest_asyncio
-from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
@@ -14,18 +12,6 @@ from sqlalchemy import select
 
 from app.db.models import Base, Settings as SettingsModel, TrackingLog
 from app.rag.retriever import RetrievalResult
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def _make_async_session_cm(session):
-    """Return an async context manager that yields *session*."""
-    @asynccontextmanager
-    async def _cm():
-        yield session
-    return _cm
 
 
 # ---------------------------------------------------------------------------
@@ -52,12 +38,9 @@ async def db_session():
 
 @pytest.mark.asyncio
 async def test_get_user_context_no_settings(db_session):
-    with patch(
-        "app.agent.tool_handlers.AsyncSessionLocal",
-        side_effect=_make_async_session_cm(db_session),
-    ):
-        from app.agent.tool_handlers import handle_get_user_context
-        result = await handle_get_user_context({})
+    from app.agent.tool_handlers import handle_get_user_context
+
+    result = await handle_get_user_context({}, db=db_session)
 
     assert result["display_name"] is None
     assert result["about_me"] is None
@@ -67,16 +50,12 @@ async def test_get_user_context_no_settings(db_session):
 
 @pytest.mark.asyncio
 async def test_get_user_context_with_settings(db_session):
-    row = SettingsModel(id=1, display_name="Bob")
-    db_session.add(row)
+    db_session.add(SettingsModel(id=1, display_name="Bob"))
     await db_session.commit()
 
-    with patch(
-        "app.agent.tool_handlers.AsyncSessionLocal",
-        side_effect=_make_async_session_cm(db_session),
-    ):
-        from app.agent.tool_handlers import handle_get_user_context
-        result = await handle_get_user_context({})
+    from app.agent.tool_handlers import handle_get_user_context
+
+    result = await handle_get_user_context({}, db=db_session)
 
     assert result["display_name"] == "Bob"
 
@@ -87,12 +66,9 @@ async def test_get_user_context_with_settings(db_session):
 
 @pytest.mark.asyncio
 async def test_update_user_context_creates_settings(db_session):
-    with patch(
-        "app.agent.tool_handlers.AsyncSessionLocal",
-        side_effect=_make_async_session_cm(db_session),
-    ):
-        from app.agent.tool_handlers import handle_update_user_context
-        result = await handle_update_user_context({"display_name": "Carol"})
+    from app.agent.tool_handlers import handle_update_user_context
+
+    result = await handle_update_user_context({"display_name": "Carol"}, db=db_session)
 
     assert result["updated"] is True
     fetched = await db_session.execute(
@@ -108,12 +84,9 @@ async def test_update_user_context_updates_existing(db_session):
     db_session.add(SettingsModel(id=1, display_name="Old"))
     await db_session.commit()
 
-    with patch(
-        "app.agent.tool_handlers.AsyncSessionLocal",
-        side_effect=_make_async_session_cm(db_session),
-    ):
-        from app.agent.tool_handlers import handle_update_user_context
-        await handle_update_user_context({"display_name": "New"})
+    from app.agent.tool_handlers import handle_update_user_context
+
+    await handle_update_user_context({"display_name": "New"}, db=db_session)
 
     fetched = await db_session.execute(
         select(SettingsModel).where(SettingsModel.id == 1)
@@ -128,12 +101,9 @@ async def test_update_user_context_updates_existing(db_session):
 
 @pytest.mark.asyncio
 async def test_log_entry_creates_row(db_session):
-    with patch(
-        "app.agent.tool_handlers.AsyncSessionLocal",
-        side_effect=_make_async_session_cm(db_session),
-    ):
-        from app.agent.tool_handlers import handle_log_entry
-        result = await handle_log_entry({"log_type": "meal", "notes": "Had salad"})
+    from app.agent.tool_handlers import handle_log_entry
+
+    result = await handle_log_entry({"log_type": "meal", "notes": "Had salad"}, db=db_session)
 
     assert result["logged"] is True
     assert result["log_type"] == "meal"
@@ -150,12 +120,9 @@ async def test_log_entry_creates_row(db_session):
 
 @pytest.mark.asyncio
 async def test_get_tracking_history_empty(db_session):
-    with patch(
-        "app.agent.tool_handlers.AsyncSessionLocal",
-        side_effect=_make_async_session_cm(db_session),
-    ):
-        from app.agent.tool_handlers import handle_get_tracking_history
-        result = await handle_get_tracking_history({})
+    from app.agent.tool_handlers import handle_get_tracking_history
+
+    result = await handle_get_tracking_history({}, db=db_session)
 
     assert result == {"logs": []}
 
@@ -166,12 +133,9 @@ async def test_get_tracking_history_filter(db_session):
     db_session.add(TrackingLog(id=str(uuid.uuid4()), log_type="symptom", notes="Bloating"))
     await db_session.commit()
 
-    with patch(
-        "app.agent.tool_handlers.AsyncSessionLocal",
-        side_effect=_make_async_session_cm(db_session),
-    ):
-        from app.agent.tool_handlers import handle_get_tracking_history
-        result = await handle_get_tracking_history({"log_type": "meal"})
+    from app.agent.tool_handlers import handle_get_tracking_history
+
+    result = await handle_get_tracking_history({"log_type": "meal"}, db=db_session)
 
     assert len(result["logs"]) == 1
     assert result["logs"][0]["log_type"] == "meal"
@@ -182,7 +146,7 @@ async def test_get_tracking_history_filter(db_session):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_search_knowledge_base(db_session):
+async def test_search_knowledge_base():
     fake_results = [
         RetrievalResult(
             text="Some content",
@@ -195,6 +159,7 @@ async def test_search_knowledge_base(db_session):
     ]
     with patch("app.agent.tool_handlers.retrieve", new=AsyncMock(return_value=fake_results)):
         from app.agent.tool_handlers import handle_search_knowledge_base
+
         result = await handle_search_knowledge_base({"query": "test"})
 
     assert len(result["results"]) == 1
@@ -207,7 +172,7 @@ async def test_search_knowledge_base(db_session):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_generate_plan(db_session):
+async def test_generate_plan():
     import json
 
     plan_json = json.dumps({
@@ -225,12 +190,12 @@ async def test_generate_plan(db_session):
         new=AsyncMock(return_value=mock_response),
     ):
         from app.agent.tool_handlers import handle_generate_plan
+
         result = await handle_generate_plan({
             "plan_type": "meal",
             "description": "Healthy week",
         })
 
-    assert "title" in result
     assert result["title"] == "7-Day Meal Plan"
 
 
@@ -240,7 +205,6 @@ async def test_generate_plan(db_session):
 
 @pytest.mark.asyncio
 async def test_get_personal_memories_no_query():
-    """When no query is given, MemoryStore.list_all is called."""
     fake_memories = [{"id": "m1", "content": "Likes running", "category": "preference"}]
     with patch("app.agent.tool_handlers.MemoryStore") as MockStore:
         instance = MockStore.return_value
@@ -248,6 +212,7 @@ async def test_get_personal_memories_no_query():
         instance.search = AsyncMock(return_value=[])
 
         from app.agent.tool_handlers import handle_get_personal_memories
+
         result = await handle_get_personal_memories({})
 
     instance.list_all.assert_called_once()
@@ -256,7 +221,6 @@ async def test_get_personal_memories_no_query():
 
 @pytest.mark.asyncio
 async def test_get_personal_memories_with_query():
-    """When a query is given, MemoryStore.search is called with that query."""
     fake_memories = [{"id": "m2", "content": "Eats low-FODMAP", "category": "preference"}]
     with patch("app.agent.tool_handlers.MemoryStore") as MockStore:
         instance = MockStore.return_value
@@ -264,6 +228,7 @@ async def test_get_personal_memories_with_query():
         instance.list_all = AsyncMock(return_value=[])
 
         from app.agent.tool_handlers import handle_get_personal_memories
+
         result = await handle_get_personal_memories({"query": "food"})
 
     instance.search.assert_called_once_with("food")

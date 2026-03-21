@@ -1,25 +1,14 @@
 """
 Integration tests for app.agent.loop.run_agent.
-Includes the 2 original tests plus 4 new ones.
 """
 import json
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch, call
+from unittest.mock import AsyncMock, MagicMock, patch
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-def _simple_response(content: str = "Test response"):
-    """Build a mock LLM response with no tool calls."""
-    choice = MagicMock()
-    choice.message.content = content
-    choice.message.tool_calls = None
-    resp = MagicMock()
-    resp.choices = [choice]
-    return resp
-
 
 def _tool_response(tool_name: str, tool_id: str = "tc_1", args: dict | None = None):
     """Build a mock LLM response that contains a single tool call."""
@@ -40,8 +29,24 @@ def _tool_response(tool_name: str, tool_id: str = "tc_1", args: dict | None = No
     return resp
 
 
+def _no_tool_response():
+    """Build a mock LLM response with no tool calls (triggers streaming path)."""
+    choice = MagicMock()
+    choice.message.content = None
+    choice.message.tool_calls = None
+    resp = MagicMock()
+    resp.choices = [choice]
+    return resp
+
+
+async def _stream_tokens(*tokens: str):
+    """Async generator that yields a fixed sequence of tokens."""
+    for token in tokens:
+        yield token
+
+
 def _make_db(settings_row=None):
-    """Create a minimal async mock DB that returns *settings_row* from execute."""
+    """Create a minimal async mock DB."""
     result = MagicMock()
     result.scalar_one_or_none.return_value = settings_row
     db = AsyncMock()
@@ -49,21 +54,29 @@ def _make_db(settings_row=None):
     return db
 
 
+def _make_qdrant():
+    return MagicMock()
+
+
 # ---------------------------------------------------------------------------
-# Original tests (preserved from tests/test_agent_loop.py)
+# Tests
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
 async def test_agent_loop_simple_response():
-    """Agent loop returns text when no tool calls are needed."""
+    """Agent loop emits text and finish events when no tool calls are made."""
     from app.agent.loop import run_agent
 
     messages = [{"role": "user", "content": "Hello, what is 2+2?"}]
 
-    with patch("app.agent.loop.chat_completion", return_value=_simple_response("2+2 equals 4.")), \
+    with patch("app.agent.loop.chat_completion", return_value=_no_tool_response()), \
+         patch(
+             "app.agent.loop.stream_chat_completion",
+             return_value=_stream_tokens("2+2 ", "equals 4."),
+         ), \
          patch("app.memory.store.MemoryStore.search", new=AsyncMock(return_value=[])):
         chunks = []
-        async for chunk in run_agent(messages, "test-conv-123", _make_db()):
+        async for chunk in run_agent(messages, "conv-1", _make_db(), _make_qdrant()):
             chunks.append(chunk)
 
     text_chunks = [c for c in chunks if c.startswith("0:")]
@@ -74,7 +87,7 @@ async def test_agent_loop_simple_response():
 
 @pytest.mark.asyncio
 async def test_agent_loop_max_iterations():
-    """Agent loop stops at max iterations when a tool keeps being called."""
+    """Agent loop emits a finish event after hitting max iterations."""
     from app.agent.loop import run_agent
 
     messages = [{"role": "user", "content": "Test"}]
@@ -82,49 +95,45 @@ async def test_agent_loop_max_iterations():
     with patch("app.agent.loop.chat_completion", return_value=_tool_response("get_user_context")), \
          patch("app.memory.store.MemoryStore.search", new=AsyncMock(return_value=[])), \
          patch(
-             "app.agent.tool_handlers.handle_get_user_context",
-             new=AsyncMock(return_value={"display_name": None}),
+             "app.agent.loop.TOOL_HANDLERS",
+             {"get_user_context": AsyncMock(return_value={"display_name": None})},
          ):
         chunks = []
-        async for chunk in run_agent(messages, "test-conv", _make_db()):
+        async for chunk in run_agent(messages, "conv-2", _make_db(), _make_qdrant()):
             chunks.append(chunk)
 
     finish_chunks = [c for c in chunks if c.startswith("d:")]
     assert len(finish_chunks) == 1
 
 
-# ---------------------------------------------------------------------------
-# New tests
-# ---------------------------------------------------------------------------
-
 @pytest.mark.asyncio
 async def test_agent_loop_tool_call_then_text():
-    """First LLM call returns a tool call; second returns text → all SSE event
-    types (9:, a:, 0:, d:) are present in the output."""
+    """First LLM call returns tool call; second enters streaming — all SSE types present."""
     from app.agent.loop import run_agent
 
     messages = [{"role": "user", "content": "Log my meal"}]
 
-    tool_resp = _tool_response("log_entry", "tc_x", {"log_type": "meal"})
-    text_resp = _simple_response("Meal logged!")
-
     call_count = 0
 
-    async def _side_effect(**kwargs):
+    async def _chat_side_effect(**kwargs):
         nonlocal call_count
         call_count += 1
         if call_count == 1:
-            return tool_resp
-        return text_resp
+            return _tool_response("log_entry", "tc_x", {"log_type": "meal"})
+        return _no_tool_response()
 
-    with patch("app.agent.loop.chat_completion", side_effect=_side_effect), \
+    with patch("app.agent.loop.chat_completion", side_effect=_chat_side_effect), \
+         patch(
+             "app.agent.loop.stream_chat_completion",
+             return_value=_stream_tokens("Meal logged!"),
+         ), \
          patch("app.memory.store.MemoryStore.search", new=AsyncMock(return_value=[])), \
          patch(
              "app.agent.loop.TOOL_HANDLERS",
              {"log_entry": AsyncMock(return_value={"logged": True, "log_type": "meal"})},
          ):
         chunks = []
-        async for chunk in run_agent(messages, "conv-1", _make_db()):
+        async for chunk in run_agent(messages, "conv-3", _make_db(), _make_qdrant()):
             chunks.append(chunk)
 
     prefixes = {c.split(":")[0] for c in chunks}
@@ -140,24 +149,25 @@ async def test_agent_loop_emits_correct_tool_name():
     from app.agent.loop import run_agent
 
     messages = [{"role": "user", "content": "Log a meal"}]
-    tool_resp = _tool_response("log_entry", "tc_y", {"log_type": "meal"})
-    text_resp = _simple_response("Done")
-
     call_count = 0
 
-    async def _side_effect(**kwargs):
+    async def _chat_side_effect(**kwargs):
         nonlocal call_count
         call_count += 1
-        return tool_resp if call_count == 1 else text_resp
+        return _tool_response("log_entry", "tc_y", {"log_type": "meal"}) if call_count == 1 else _no_tool_response()
 
-    with patch("app.agent.loop.chat_completion", side_effect=_side_effect), \
+    with patch("app.agent.loop.chat_completion", side_effect=_chat_side_effect), \
+         patch(
+             "app.agent.loop.stream_chat_completion",
+             return_value=_stream_tokens("Done"),
+         ), \
          patch("app.memory.store.MemoryStore.search", new=AsyncMock(return_value=[])), \
          patch(
              "app.agent.loop.TOOL_HANDLERS",
              {"log_entry": AsyncMock(return_value={"logged": True})},
          ):
         chunks = []
-        async for chunk in run_agent(messages, "conv-2", _make_db()):
+        async for chunk in run_agent(messages, "conv-4", _make_db(), _make_qdrant()):
             chunks.append(chunk)
 
     tool_events = [c for c in chunks if c.startswith("9:")]
@@ -168,8 +178,7 @@ async def test_agent_loop_emits_correct_tool_name():
 
 @pytest.mark.asyncio
 async def test_agent_loop_injects_memories():
-    """When MemoryStore.search returns memories, the system prompt should
-    contain the memory content."""
+    """When MemoryStore returns memories, system prompt includes them."""
     from app.agent.loop import run_agent
 
     messages = [{"role": "user", "content": "What do I like to eat?"}]
@@ -179,21 +188,24 @@ async def test_agent_loop_injects_memories():
 
     async def _capture(**kwargs):
         captured_messages.extend(kwargs.get("messages", []))
-        return _simple_response("You like running!")
+        return _no_tool_response()
 
     settings_row = MagicMock()
     settings_row.knowledge_mode = "augmented"
     settings_row.personal_memory_enabled = True
 
     with patch("app.agent.loop.chat_completion", side_effect=_capture), \
+         patch(
+             "app.agent.loop.stream_chat_completion",
+             return_value=_stream_tokens("You like running!"),
+         ), \
          patch("app.memory.store.MemoryStore.search", new=AsyncMock(return_value=fake_memory)):
-        async for _ in run_agent(messages, "conv-3", _make_db(settings_row)):
+        async for _ in run_agent(messages, "conv-5", _make_db(settings_row), _make_qdrant()):
             pass
 
     system_msgs = [m for m in captured_messages if m.get("role") == "system"]
     assert system_msgs, "No system message was sent"
-    system_content = system_msgs[0]["content"]
-    assert "Likes running" in system_content
+    assert "Likes running" in system_msgs[0]["content"]
 
 
 @pytest.mark.asyncio
@@ -209,9 +221,13 @@ async def test_agent_loop_skips_memory_when_disabled():
 
     search_mock = AsyncMock(return_value=[])
 
-    with patch("app.agent.loop.chat_completion", return_value=_simple_response()), \
+    with patch("app.agent.loop.chat_completion", return_value=_no_tool_response()), \
+         patch(
+             "app.agent.loop.stream_chat_completion",
+             return_value=_stream_tokens("Hi!"),
+         ), \
          patch("app.memory.store.MemoryStore.search", new=search_mock):
-        async for _ in run_agent(messages, "conv-4", _make_db(settings_row)):
+        async for _ in run_agent(messages, "conv-6", _make_db(settings_row), _make_qdrant()):
             pass
 
     search_mock.assert_not_called()
